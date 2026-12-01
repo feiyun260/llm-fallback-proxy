@@ -101,7 +101,7 @@ class TestConfigValidation(unittest.TestCase):
     def test_rejects_url_with_credentials_or_invalid_scheme(self):
         for bad_url in (
             "ftp://example.com/v1/chat/completions",
-            "https://user:pass@example.com/v1/chat/completions",
+            "https://user@example.com/v1/chat/completions",
             "https://example.com/v1/chat/completions#frag",
             "https://example.com/v1/chat completions",
         ):

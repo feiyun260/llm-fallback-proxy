@@ -80,9 +80,10 @@ llm-fallback-proxy --version
 
 ```bash
 export OPENROUTER_API_KEY="sk-or-..."
-export OPENAI_API_KEY="sk-..."
+export OPENAI_API_KEY="your-openai-key"
 
-cp examples/config.minimal.json config.json
+llm-fallback-proxy init --non-interactive --preset minimal --output config.json
+# Or copy examples/config.minimal.json to config.json when running without installation.
 # If installed with `pip install -e .`:
 llm-fallback-proxy --config config.json
 # Or without installing:
@@ -197,22 +198,40 @@ See [examples/config.coding-agent.json](examples/config.coding-agent.json) for a
 
 ---
 
+## Config wizard and upstream diagnostics
+
+```bash
+llm-fallback-proxy init
+llm-fallback-proxy init --non-interactive --preset coding-agent --output config.json
+llm-fallback-proxy --config config.json --doctor --doctor-timeout 10 --json
+```
+
+`init` asks for the bind host and port, preset, optional JSONL audit log, and destination. Both presets write `${ENV_VAR}` placeholders for keys. `minimal` configures `tier-free`; `coding-agent` adds `tier-balanced` and `tier-frontier`. Enable the paid upstreams explicitly if you want to use them. Use `--force` to replace an existing file.
+
+`--validate` checks the config offline. `--doctor` probes each eligible upstream with a minimal non-streaming `max_tokens=1` probe (subject to the upstream's configured token floor). The probe can consume provider quota but does not affect runtime cooldowns. The timeout is a per-probe socket timeout in seconds. Omit `--json` for a table. The command exits `0` when every configured tier has at least one successful probe, and `1` otherwise.
+
 ## Debugging & Observability
+
+### Status dashboard
+
+Open `http://127.0.0.1:18791/ui` or `/` on the running proxy. The offline dashboard refreshes every 5 seconds and shows routing tiers, upstream readiness and cooldowns, and the last 50 completed routing requests. `GET /api/recent` returns those sanitized records in a `requests` array, oldest first. History is in memory, works with disk auditing disabled, and resets on restart. The dashboard reports routing readiness; run `--doctor` for an active upstream check.
+
+![llm-fallback-proxy local status dashboard](docs/assets/dashboard.png)
 
 - **`GET /health`**: Inspect active tier chains, per-upstream readiness (`enabled`, `has_key`, `expired`, `paused`, `cooling`, `failures`, `cooldown_remaining_s`), and `config_reload_error`. Secrets are strictly excluded.
 - **`GET /v1/models`**: OpenAI-compatible model listing of configured tiers.
 - **`X-Skip-Upstreams` header**: Comma-separated upstream names or target model names to bypass for a single request (great for testing fallback paths).
 - **`X-Fallback-Winner` header**: Returned on every successful `/v1/chat/completions` (`200`) response showing which upstream won.
-- **JSONL audit log**: Records timestamp, requested tier, winning upstream, whether fallback occurred (`fallback_used`, `false` when exhausted), total latency, winning attempt's first-token latency (`attempt_first_token_ms`), and every attempt's status and duration.
+- **JSONL audit log**: Records timestamp, the resolved effective tier (`requested`), winning upstream, whether fallback occurred (`fallback_used`, `false` when exhausted), total latency, winning attempt's first-token latency (`attempt_first_token_ms`), and every attempt's status and duration.
 
 ---
 
 ## Security Design
 
-- **Loopback-first & browser CSRF protection**: Binds to `127.0.0.1` by default and rejects non-loopback `Origin` browser requests with `403`. Intended for local single-user use; place behind an authenticated reverse proxy if exposing beyond loopback.
+- **Loopback-first & browser CSRF protection**: Binds to `127.0.0.1` by default and rejects non-loopback or wrong-port `Host` headers on a loopback bind. Browser `Origin` headers must use HTTP(S), a loopback host, and the proxy's explicit port; rejected requests receive `403`. Intended for local single-user use; place behind an authenticated reverse proxy if exposing beyond loopback.
 - **HTTPS by default**: Non-loopback plaintext `http://` upstreams are rejected unless `allow_insecure_http: true` is explicitly configured.
 - **No redirect following**: Upstreams returning HTTP `301`/`302`/`307`/`308` are rejected and treated as failover errors so `Authorization: Bearer ...` headers are never forwarded to another host or downgraded from HTTPS to HTTP.
-- **No secret leakage**: `/health`, `/v1/models`, 502 attempt summaries, `--validate`, and audit logs never include API keys or `Authorization` headers.
+- **Credential handling**: `/health`, `/ui`, `/api/recent`, `/v1/models`, 502 attempt summaries, CLI diagnostics, and audit logs omit API keys and `Authorization` headers.
 - **Strict config validation & safe reload**: Unknown config keys (e.g. a typo in `expires_at`), control characters, reserved hop-by-hop headers, URL credentials, non-finite JSON numbers, and invalid schemas are rejected. A broken hot-reload keeps the last known good configuration active.
 
 ---

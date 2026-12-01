@@ -80,9 +80,10 @@ llm-fallback-proxy --version
 
 ```bash
 export OPENROUTER_API_KEY="sk-or-..."
-export OPENAI_API_KEY="sk-..."
+export OPENAI_API_KEY="your-openai-key"
 
-cp examples/config.minimal.json config.json
+llm-fallback-proxy init --non-interactive --preset minimal --output config.json
+# 免安装时，也可将 examples/config.minimal.json 复制为 config.json。
 # 若已执行 pip install -e .：
 llm-fallback-proxy --config config.json
 # 或免安装直接跑：
@@ -199,22 +200,40 @@ print(resp.choices[0].message.content)
 
 ---
 
+## 配置向导与上游诊断
+
+```bash
+llm-fallback-proxy init
+llm-fallback-proxy init --non-interactive --preset coding-agent --output config.json
+llm-fallback-proxy --config config.json --doctor --doctor-timeout 10 --json
+```
+
+`init` 会询问监听地址与端口、预设、是否启用 JSONL 审计日志及输出位置。两个预设都用 `${ENV_VAR}` 占位符引用密钥。`minimal` 提供 `tier-free`，`coding-agent` 增加 `tier-balanced` 和 `tier-frontier`。需要付费上游时请手动启用。覆盖已有文件须加 `--force`。
+
+`--validate` 离线检查配置。`--doctor` 并发向符合条件的上游发送 `max_tokens=1` 的最小非流式探测（仍遵守上游配置的 token 下限）。探测可能消耗服务商额度，但不会影响运行时冷却状态。超时参数以秒为单位，作用于每次探测的套接字操作。省略 `--json` 可查看表格。每个已配置分层都有至少一个探测成功的上游时，退出码为 `0`，否则为 `1`。
+
 ## 调试与观测
+
+### 状态面板
+
+启动代理后打开 `http://127.0.0.1:18791/ui` 或 `/`。面板无需联网加载资源，每 5 秒刷新，展示路由链、上游可用与冷却状态，以及最近 50 条已完成路由的请求。`GET /api/recent` 返回 `requests` 数组，按从旧到新排列。记录只保存在内存中，关闭磁盘审计也可查看，重启后清空。面板展示路由状态，如需主动探测上游，请运行 `--doctor`。
+
+![llm-fallback-proxy 本地状态面板](docs/assets/dashboard.png)
 
 - **`GET /health`**：查看生效路由链、每个上游的实时状态（`enabled`、`has_key`、`expired`、`paused`、`cooling`、`failures`、`cooldown_remaining_s`）以及热加载错误（`config_reload_error`），严禁输出任何密钥。
 - **`GET /v1/models`**：以 OpenAI 兼容格式返回已配置的逻辑分层列表。
 - **`X-Skip-Upstreams` 请求头**：用逗号分隔上游名或目标模型名，在单次请求里临时跳过它们，方便灰度调试与演练降级链。
 - **`X-Fallback-Winner` 响应头**：在每次成功的 `/v1/chat/completions`（`200`）响应上返回最终命中的上游名称。
-- **JSONL 审计日志**：记录时间戳、请求分层、命中上游、是否发生兜底切换（`fallback_used`，全失败时为 `false`）、总耗时、命中尝试的首字耗时（`attempt_first_token_ms`）及每次尝试的状态与耗时。
+- **JSONL 审计日志**：记录时间戳、解析后实际使用的分层（`requested`）、命中上游、是否发生兜底切换（`fallback_used`，全失败时为 `false`）、总耗时、命中尝试的首字耗时（`attempt_first_token_ms`）及每次尝试的状态与耗时。
 
 ---
 
 ## 安全设计
 
-- **默认本机回环 + 跨站防护**：默认只绑定 `127.0.0.1`，且拒绝非回环来源的浏览器 `Origin` 跨站请求（返回 `403`）。面向本机单用户设计；如需暴露给局域网或公网，请在前方加带鉴权的反向代理。
+- **默认本机回环 + 跨站防护**：默认只绑定 `127.0.0.1`，绑定回环地址时，`Host` 必须指向回环地址且端口匹配。浏览器 `Origin` 必须使用 HTTP(S)、回环地址并显式指定代理端口；不符合时返回 `403`。面向本机单用户设计；如需暴露给局域网或公网，请在前方加带鉴权的反向代理。
 - **默认强制 HTTPS**：非回环远端禁止明文 `http://` 上游，除非显式配置 `allow_insecure_http: true`；对本机回环上游自动绕过环境变量 `HTTP_PROXY`，避免本地凭据误发给外部代理。
 - **禁止跟随 3xx 重定向**：上游返回 `301`/`302`/`307`/`308` 一律阻断并触发兜底切换，防止 `Authorization: Bearer ...` 泄露给第三方主机或从 HTTPS 降级为明文 HTTP。
-- **零密钥泄露**：`/health`、`/v1/models`、502 失败汇总、`--validate` 输出与审计日志均严格过滤 API Key 与 `Authorization` 请求头。
+- **凭据保护**：`/health`、`/ui`、`/api/recent`、`/v1/models`、502 失败汇总、命令行诊断与审计日志均省略 API Key 和 `Authorization` 请求头。
 - **严格配置校验与安全热加载**：拒绝未知字段（防止把 `expires_at` 拼错后静默失效）、控制字符、保留头、URL 内嵌凭据与非有限 JSON 数值；热加载文件损坏时自动维持上一份合法配置。
 
 ---

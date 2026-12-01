@@ -1,6 +1,7 @@
 """Validated configuration and atomic last-known-good snapshots."""
 
 from datetime import datetime, timezone
+import ipaddress
 import json
 import math
 import os
@@ -12,7 +13,6 @@ from urllib.parse import urlsplit
 _ENV = re.compile(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*")
 _HEADER = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _RESERVED_HEADERS = {
     "connection",
     "content-length",
@@ -62,6 +62,20 @@ class ConfigError(ValueError):
     """A configuration error whose message is safe to display."""
 
 
+def is_loopback_host(host):
+    """Recognize literal loopback addresses and localhost without DNS resolution."""
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _object(value, field):
     if not isinstance(value, dict):
         raise ConfigError(f"{field} must be an object")
@@ -69,9 +83,8 @@ def _object(value, field):
 
 
 def _check_known_keys(obj, allowed, scope):
-    unknown = sorted(set(obj) - allowed)
-    if unknown:
-        raise ConfigError(f"unknown field(s) in {scope}: {', '.join(unknown)}")
+    if set(obj) - allowed:
+        raise ConfigError(f"unknown field(s) in {scope}")
 
 
 def _integer(value, field, minimum=1, maximum=None):
@@ -149,8 +162,7 @@ def _upstream(raw, env):
         raise ConfigError("upstream url must be an HTTP(S) URL without user info or fragments") from None
 
     allow_insecure_http = _boolean(raw, "allow_insecure_http", False)
-    is_loopback = parts.hostname.lower() in _LOOPBACK_HOSTS
-    if parts.scheme == "http" and not is_loopback and not allow_insecure_http:
+    if parts.scheme == "http" and not is_loopback_host(parts.hostname) and not allow_insecure_http:
         raise ConfigError(
             "non-loopback HTTP upstream requires explicit allow_insecure_http: true"
         )
@@ -211,8 +223,29 @@ def validate_config(raw, env=None):
     probe = _object(raw.get("stream_probe", {}), "stream_probe")
     _check_known_keys(probe, _PROBE_KEYS, "stream_probe")
     audit_log = raw.get("audit_log")
+    host = _string(raw.get("host", "127.0.0.1"), "host")
+    if any(ord(char) < 32 or ord(char) == 127 or char in "/?#@\\%" for char in host):
+        raise ConfigError("host must be a hostname or IP address without delimiters")
+    if host.startswith("[") or host.endswith("]"):
+        try:
+            parsed_host = ipaddress.ip_address(host[1:-1])
+            if parsed_host.version != 6:
+                raise ValueError
+            host = str(parsed_host)
+        except ValueError:
+            raise ConfigError("host must be a hostname or IP address without delimiters") from None
+    elif ":" in host:
+        try:
+            parsed_host = ipaddress.ip_address(host)
+            if parsed_host.version != 6:
+                raise ValueError
+            host = str(parsed_host)
+        except ValueError:
+            raise ConfigError("host must be a hostname or IP address without delimiters") from None
+    elif len(host) > 253 or any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") or any(not (char.isascii() and (char.isalnum() or char == "-")) for char in label) for label in host.split(".")):
+        raise ConfigError("host must be a hostname or IP address without delimiters")
     return {
-        "host": _string(raw.get("host", "127.0.0.1"), "host"),
+        "host": host,
         "port": _integer(raw.get("port", 18791), "port", 1, 65535),
         "default_tier": default,
         "audit_log": _string(audit_log, "audit_log") if audit_log is not None else None,

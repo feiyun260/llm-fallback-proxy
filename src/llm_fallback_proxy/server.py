@@ -1,17 +1,21 @@
 """HTTP transport for the local OpenAI-compatible LLM fallback gateway."""
 
+from collections import deque
 from datetime import datetime, timezone
 import http.client
 import http.server
+import ipaddress
 import json
 from pathlib import Path
+import re
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from .config import safe_upstream_view
+from .config import is_loopback_host, safe_upstream_view
 from .cooldown import CooldownTracker, effective_chain
 from .probing import (
     SSEEventParser,
@@ -20,8 +24,13 @@ from .probing import (
     probe_stream,
     request_has_image,
 )
+from .ui import DASHBOARD_HTML, DASHBOARD_HEADERS
 
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_RECENT_FIELDS = ("requested", "stream", "winner", "fallback_used", "total_ms")
+_ATTEMPT_FIELDS = ("upstream", "status", "ms", "attempt_first_token_ms")
+
+_MAX_RECENT_ATTEMPTS = 20
+_AUTHORITY = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.]+)(?::([0-9]{1,5}))?")
 _CLIENT_SOCKET_TIMEOUT = 30
 _MAX_CONTENT_LENGTH_DIGITS = 18
 
@@ -35,15 +44,37 @@ def _is_loopback_url(url):
         host = (urlsplit(url).hostname or "").lower()
     except ValueError:
         return False
-    return host in _LOOPBACK_HOSTS
+    return is_loopback_host(host)
 
 
-def _origin_is_loopback(origin):
-    try:
-        parts = urlsplit(origin.strip())
-    except ValueError:
+def _loopback_authority_matches(authority, port, *, allow_omitted_port=False):
+    match = _AUTHORITY.fullmatch(authority)
+    if not match:
         return False
-    return parts.scheme in {"http", "https"} and (parts.hostname or "").lower() in _LOOPBACK_HOSTS
+    host, explicit_port = match.groups()
+    if host.startswith("[") and ":" not in host:
+        return False
+    return is_loopback_host(host) and (
+        int(explicit_port) == port if explicit_port is not None else allow_omitted_port and port == 80
+    )
+
+
+def _origin_matches(origin, port):
+    scheme, _, authority = origin.partition("://")
+    return scheme.lower() in {"http", "https"} and _loopback_authority_matches(authority, port)
+
+
+def _sanitize_recent(entry, ts):
+    record = {field: entry.get(field) for field in _RECENT_FIELDS}
+    attempts = entry.get("attempts") or []
+    record["ts"] = ts
+    record["attempts"] = [
+        {field: attempt.get(field) for field in _ATTEMPT_FIELDS if field in attempt}
+        for attempt in attempts[:_MAX_RECENT_ATTEMPTS]
+    ]
+    if len(attempts) > _MAX_RECENT_ATTEMPTS:
+        record["attempts_truncated"] = len(attempts) - _MAX_RECENT_ATTEMPTS
+    return record
 
 
 class _NoUpstreamRedirect(urllib.request.HTTPRedirectHandler):
@@ -88,10 +119,18 @@ class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
         self.audit_log = audit_log
         self._clock = clock
         self._lock = threading.Lock()
+        self._audit_file_lock = threading.Lock()
+        self._recent = deque(maxlen=50)
         self._policy = None
         self._tracker = None
         self._inflight = threading.BoundedSemaphore(max_concurrent)
+        try:
+            if ipaddress.ip_address(address[0]).version == 6:
+                self.address_family = socket.AF_INET6
+        except ValueError:
+            pass
         super().__init__(address, FallbackHandler)
+        self.loopback_bind = is_loopback_host(self.server_address[0])
 
     def process_request(self, request, client_address):
         """Enforce max_concurrent BEFORE spawning a worker thread."""
@@ -129,18 +168,25 @@ class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
                 self._tracker = CooldownTracker(**self._policy, clock=self._clock)
             return config, error, self._tracker
 
+    def recent(self):
+        with self._lock:
+            return list(self._recent)
+
     def audit(self, config, entry):
-        path = self.audit_log or config["audit_log"]
-        if not path:
-            return
         try:
-            target = Path(path).expanduser()
+            ts = datetime.now(timezone.utc).isoformat()
+            record = _sanitize_recent(entry, ts)
             with self._lock:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                record = dict(entry, ts=datetime.now(timezone.utc).isoformat())
-                with target.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-        except OSError:
+                self._recent.append(record)
+            path = self.audit_log or config.get("audit_log")
+            if path:
+                with self._audit_file_lock:
+                    target = Path(path).expanduser()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps(dict(entry, ts=ts), ensure_ascii=False) + "\n")
+        except Exception:
+            # Best-effort telemetry must never interrupt the response.
             pass
 
 
@@ -151,15 +197,17 @@ class FallbackHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):  # noqa: A002
         pass
 
-    def send_body(self, status, body, winner=None):
+    def send_body(self, status, body, winner=None, *, content_type="application/json", headers=()):
         self.close_connection = True
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
+            for name, value in headers:
+                self.send_header(name, value)
             if winner:
                 self.send_header("X-Fallback-Winner", winner)
             self.end_headers()
@@ -171,10 +219,16 @@ class FallbackHandler(http.server.BaseHTTPRequestHandler):
     def send_error_json(self, status, message, **extra):
         self.send_body(status, {"error": dict(message=message, **extra)})
 
-    def _reject_cross_origin(self):
-        origin = self.headers.get("Origin")
-        if origin and not _origin_is_loopback(origin):
-            self.send_error_json(403, "Cross-origin browser requests are forbidden")
+    def _reject_cross_origin(self, *, headers=()):
+        port = self.server.server_port
+        if self.server.loopback_bind:
+            hosts = self.headers.get_all("Host", [])
+            if len(hosts) != 1 or not _loopback_authority_matches(hosts[0].strip(), port, allow_omitted_port=True):
+                self.send_body(403, {"error": {"message": "Invalid Host header"}}, headers=headers)
+                return True
+        origins = self.headers.get_all("Origin", [])
+        if origins and (len(origins) != 1 or not _origin_matches(origins[0].strip(), port)):
+            self.send_body(403, {"error": {"message": "Cross-origin browser requests are forbidden"}}, headers=headers)
             return True
         return False
 
@@ -235,9 +289,14 @@ class FallbackHandler(http.server.BaseHTTPRequestHandler):
                 return terminal_status
 
     def do_GET(self):
-        if self._reject_cross_origin():
-            return
         path = urlsplit(self.path).path
+        headers = DASHBOARD_HEADERS if path in ("/", "/ui", "/api/recent") else ()
+        if self._reject_cross_origin(headers=headers):
+            return
+        if path in ("/", "/ui"):
+            return self.send_body(200, DASHBOARD_HTML, content_type="text/html; charset=utf-8", headers=headers)
+        if path == "/api/recent":
+            return self.send_body(200, {"requests": self.server.recent()}, headers=headers)
         if path not in ("/models", "/v1/models", "/health"):
             return self.send_error_json(404, "Not found")
 
@@ -272,10 +331,23 @@ class FallbackHandler(http.server.BaseHTTPRequestHandler):
             result.update(
                 status="ok",
                 tiers=chains,
-                config_reload_error=error,
+                configured_tiers=config["tiers"],
+                config_reload_error="Configuration reload failed; using last valid config." if error else None,
                 upstreams={
                     name: {
                         **view,
+                        "model": upstreams[name]["model"],
+                        "text_only": upstreams[name]["text_only"],
+                        "expires_at": (
+                            upstreams[name]["expires_at"].isoformat()
+                            if upstreams[name]["expires_at"] is not None
+                            else None
+                        ),
+                        "pause_until": (
+                            upstreams[name]["pause_until"].isoformat()
+                            if upstreams[name]["pause_until"] is not None
+                            else None
+                        ),
                         "cooling": cooling[name]["cooling"],
                         "failures": cooling[name]["failures"],
                         "cooldown_remaining_s": round(cooling[name]["remaining_seconds"], 2),
