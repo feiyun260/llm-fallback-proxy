@@ -5,7 +5,7 @@
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-brightgreen.svg)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-English | [简体中文](README.zh-CN.md)
+> **Language**: **English** | [简体中文 (Chinese README)](README.zh-CN.md)
 
 **A zero-dependency, local OpenAI-compatible LLM fallback gateway built for AI coding agents and automation pipelines.**
 
