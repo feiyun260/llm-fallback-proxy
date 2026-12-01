@@ -1,0 +1,26 @@
+{
+  "host": "127.0.0.1",
+  "port": 18791,
+  "default_tier": "tier-free",
+  "upstreams": {
+    "openrouter-free": {
+      "url": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "openrouter/free",
+      "api_key": "${OPENROUTER_API_KEY}",
+      "timeout": 45
+    },
+    "openai-fallback": {
+      "url": "https://api.openai.com/v1/chat/completions",
+      "model": "gpt-4.1-mini",
+      "api_key": "${OPENAI_API_KEY}",
+      "enabled": false,
+      "timeout": 60
+    }
+  },
+  "tiers": {
+    "tier-free": [
+      "openrouter-free",
+      "openai-fallback"
+    ]
+  }
+}

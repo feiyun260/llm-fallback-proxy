@@ -1,0 +1,75 @@
+{
+  "host": "127.0.0.1",
+  "port": 18791,
+  "default_tier": "tier-free",
+  "audit_log": "./fallback-audit.jsonl",
+  "max_request_bytes": 10485760,
+  "max_response_bytes": 16777216,
+  "cooldown": {
+    "failure_threshold": 3,
+    "cooldown_seconds": 180
+  },
+  "stream_probe": {
+    "reasoning_lines": 12,
+    "max_lines": 1500
+  },
+  "upstreams": {
+    "promo-text-only": {
+      "url": "https://promo.example.invalid/v1/chat/completions",
+      "model": "promo-coder-preview",
+      "api_key": "${PROMO_API_KEY}",
+      "enabled": false,
+      "text_only": true,
+      "expires_at": "2027-01-01T00:00:00Z",
+      "timeout": 45
+    },
+    "openrouter-free": {
+      "url": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "openrouter/free",
+      "api_key": "${OPENROUTER_API_KEY}",
+      "headers": {
+        "HTTP-Referer": "https://github.com/feiyun260/llm-fallback-proxy",
+        "X-Title": "llm-fallback-proxy"
+      },
+      "timeout": 45
+    },
+    "deepseek-chat": {
+      "url": "https://api.deepseek.com/v1/chat/completions",
+      "model": "deepseek-chat",
+      "api_key": "${DEEPSEEK_API_KEY}",
+      "strip_reasoning": true,
+      "min_max_tokens": 64,
+      "timeout": 60
+    },
+    "subscription-plan": {
+      "url": "https://plan.example.invalid/v1/chat/completions",
+      "model": "coder-pro",
+      "api_key": "${PLAN_API_KEY}",
+      "enabled": false,
+      "pause_until": "2026-01-01T00:00:00Z",
+      "timeout": 60
+    },
+    "openai-frontier": {
+      "url": "https://api.openai.com/v1/chat/completions",
+      "model": "gpt-4.1",
+      "api_key": "${OPENAI_API_KEY}",
+      "min_reasoning_effort": "low",
+      "timeout": 90
+    }
+  },
+  "tiers": {
+    "tier-free": [
+      "promo-text-only",
+      "openrouter-free"
+    ],
+    "tier-balanced": [
+      "subscription-plan",
+      "deepseek-chat",
+      "openai-frontier"
+    ],
+    "tier-frontier": [
+      "openai-frontier",
+      "deepseek-chat"
+    ]
+  }
+}

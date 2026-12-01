@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-fallback-proxy"
+version = "0.1.0"
+description = "Zero-dependency local OpenAI-compatible LLM fallback gateway with SSE stream probing, cooldown circuit breaker, multimodal skipping, and quota-window guards."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+keywords = [
+    "llm",
+    "openai",
+    "proxy",
+    "fallback",
+    "gateway",
+    "sse",
+    "coding-agent",
+    "circuit-breaker",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Internet :: Proxy Servers",
+]
+dependencies = []
+
+[project.scripts]
+llm-fallback-proxy = "llm_fallback_proxy.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/feiyun260/llm-fallback-proxy"
+Repository = "https://github.com/feiyun260/llm-fallback-proxy"
+Issues = "https://github.com/feiyun260/llm-fallback-proxy/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
